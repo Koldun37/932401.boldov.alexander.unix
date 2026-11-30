@@ -4,7 +4,7 @@
 #include <string>
 #include <unistd.h>
 
-// Несериализуемое событие, передаваемое по указателю
+// Несериализуемое событие, передаваемое строго по указателю
 class Event {
 public:
     int id;
@@ -13,7 +13,6 @@ public:
     Event(int eventId, const std::string& text)
         : id(eventId), payload(text) {}
 
-    // Запрещаем копирование, чтобы объект передавался строго по указателю
     Event(const Event&) = delete;
     Event& operator=(const Event&) = delete;
 };
@@ -21,7 +20,8 @@ public:
 class Monitor {
 private:
     pthread_mutex_t mutex;
-    pthread_cond_t cond;
+    pthread_cond_t cond;      // Уведомление потребителя о новом событии
+    pthread_cond_t spaceFree; // Уведомление поставщика об освобождении буфера
     bool ready;
     bool stopping;
     Event* data;
@@ -30,10 +30,12 @@ public:
     Monitor() : ready(false), stopping(false), data(nullptr) {
         pthread_mutex_init(&mutex, nullptr);
         pthread_cond_init(&cond, nullptr);
+        pthread_cond_init(&spaceFree, nullptr);
     }
 
     ~Monitor() {
         delete data;
+        pthread_cond_destroy(&spaceFree);
         pthread_cond_destroy(&cond);
         pthread_mutex_destroy(&mutex);
     }
@@ -43,10 +45,18 @@ public:
 
     // Вызывается потоком-поставщиком
     bool provide(Event* event) {
+        if (event == nullptr) {
+            return false;
+        }
+
         pthread_mutex_lock(&mutex);
 
-        // Если предыдущее событие ещё не обработано или идёт остановка
-        if (ready || stopping) {
+        // Ждём без активного опроса, пока потребитель не заберёт прошлое событие
+        while (ready && !stopping) {
+            pthread_cond_wait(&spaceFree, &mutex);
+        }
+
+        if (stopping) {
             pthread_mutex_unlock(&mutex);
             return false;
         }
@@ -54,7 +64,6 @@ public:
         data = event;
         ready = true;
 
-        // Вывод внутри критической секции гарантирует строгую очерёдность сообщений
         std::cout << "[Поставщик]   Отправлено событие #" << event->id
                   << " (\"" << event->payload << "\", ptr=" << event << ")"
                   << std::endl;
@@ -68,12 +77,11 @@ public:
     Event* consume() {
         pthread_mutex_lock(&mutex);
 
-        // Цикл while защищает от ложных пробуждений (spurious wakeups)
+        // Защита от ложных пробуждений (spurious wakeups)
         while (!ready && !stopping) {
             pthread_cond_wait(&cond, &mutex);
         }
 
-        // Выходим, только если работа завершается и необработанных событий не осталось
         if (!ready && stopping) {
             pthread_mutex_unlock(&mutex);
             return nullptr;
@@ -87,6 +95,7 @@ public:
                   << " (\"" << event->payload << "\", ptr=" << event << ")"
                   << std::endl;
 
+        pthread_cond_signal(&spaceFree);
         pthread_mutex_unlock(&mutex);
         return event;
     }
@@ -96,6 +105,7 @@ public:
         pthread_mutex_lock(&mutex);
         stopping = true;
         pthread_cond_broadcast(&cond);
+        pthread_cond_broadcast(&spaceFree);
         pthread_mutex_unlock(&mutex);
     }
 };
@@ -113,9 +123,9 @@ void* producerThread(void* arg) {
 
         Event* event = new Event(i, "Payload_" + std::to_string(i));
 
-        // Если потребитель ещё не забрал предыдущее событие, ждём и пробуем снова
-        while (!args->monitor->provide(event)) {
-            usleep(10000);
+        if (!args->monitor->provide(event)) {
+            delete event;
+            break;
         }
     }
 
@@ -127,15 +137,15 @@ void* consumerThread(void* arg) {
     Monitor* monitor = static_cast<Monitor*>(arg);
 
     while (Event* event = monitor->consume()) {
-        // Здесь может быть любая обработка объекта event
-        delete event; // Освобождаем память после обработки
+        // Обработка события и освобождение памяти
+        delete event;
     }
 
     return nullptr;
 }
 
 int main(int argc, char* argv[]) {
-    int totalEvents = 10; // По умолчанию 10 событий (можно передать число аргументом)
+    int totalEvents = 10;
     if (argc == 2) {
         int parsed = std::atoi(argv[1]);
         if (parsed > 0) {
