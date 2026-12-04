@@ -3,6 +3,11 @@
 DATA_DIR="${DATA_DIR:-/data}"
 LOCK_FILE="$DATA_DIR/.sync.lock"
 
+if ! command -v flock >/dev/null 2>&1; then
+    echo "Ошибка: утилита 'flock' не найдена." >&2
+    exit 1
+fi
+
 if [ ! -d "$DATA_DIR" ] || [ ! -w "$DATA_DIR" ]; then
     echo "Ошибка: каталог '$DATA_DIR' не существует или недоступен для записи." >&2
     exit 1
