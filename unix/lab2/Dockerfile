@@ -4,6 +4,6 @@ WORKDIR /app
 
 COPY worker.sh /app/worker.sh
 
-RUN chmod +x /app/worker.sh && mkdir -p /data
+RUN command -v flock >/dev/null && chmod +x /app/worker.sh && mkdir -p /data
 
 ENTRYPOINT ["/app/worker.sh"]
